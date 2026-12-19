@@ -52,3 +52,16 @@ notices
 `mvn test` запускает 35 тестов, `mvn verify` — тесты и Checkstyle. Та же проверка настроена в GitHub Actions.
 
 Чтобы проверить истечение ссылки вручную, укажи в `application.properties` значения `ttl.seconds=10` и `cleanup.seconds=1`. Создай ссылку и через 10 секунд проверь `list` и `notices`.
+
+## GitHub Actions — Skillfactory, ДЗ №1
+
+В репозитории добавлен `.github/workflows/ci-cd.yml`, который выполняет:
+
+1. **Push** в любую ветку, **pull request**, ручной запуск — компиляцию Java 17, 35 JUnit 5 тестов и Checkstyle (`mvn clean verify`).
+2. **Кэширование зависимостей Maven** с помощью `actions/setup-java@v6` (`cache: maven`).
+3. **Загрузку артефакта** `link-shortener-java17` с собранным JAR в разделе Actions → конкретный запуск → Artifacts.
+4. **Публикацию релиза** с JAR в GitHub Releases при отправке тега вида `v1.0.0`. Перед публикацией обязателен успешный прогон сборки и тестов.
+
+[Workflow](https://github.com/ariverix/java-final-project-skf/blob/main/.github/workflows/ci-cd.yml) · [Запуски GitHub Actions](https://github.com/ariverix/java-final-project-skf/actions/workflows/ci-cd.yml)
+
+Все действия выполняются на `ubuntu-latest` с Temurin JDK 17. Для работы стандартного workflow дополнительных секретов не требуется.
