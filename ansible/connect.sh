@@ -36,9 +36,11 @@ fi
 # Fail closed during first-time enrollment or a deliberate key rotation.
 gh variable set DEPLOY_ENABLED -R "$repo" --body false
 ssh "${opts[@]}" "$admin" "sudo -n bash -s -- $pub" < "$here/prepare-host.sh"
+account=$(ssh "${opts[@]}" "$admin" 'sudo -n cat /var/lib/skillfactory-shortener/managed-user')
+[[ $account =~ ^sf[a-f0-9]{12}$ ]]
 ssh "${opts[@]}" -o IdentitiesOnly=yes -i "$work/key" -F /dev/null \
   -o UserKnownHostsFile="$work/known_hosts" -o GlobalKnownHostsFile=/dev/null \
-  "sfdeploy@$host" 'set -e
+  "$account@$host" 'set -e
     /usr/bin/python3 -c "import requests"
     docker info >/dev/null
     docker pull ghcr.io/ariverix/java-final-project-skf:latest
@@ -47,7 +49,7 @@ set_secret() {
   gh secret set "$1" --env production --repo "$repo"
 }
 printf %s "$host" | set_secret DEPLOY_HOST
-printf %s sfdeploy | set_secret DEPLOY_USER
+printf %s "$account" | set_secret DEPLOY_USER
 set_secret DEPLOY_SSH_KEY < "$work/key"
 set_secret DEPLOY_KNOWN_HOSTS < "$work/known_hosts"
 names=$(gh secret list --env production -R "$repo" --json name --jq '.[].name')

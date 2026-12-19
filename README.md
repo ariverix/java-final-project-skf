@@ -116,7 +116,7 @@ printf 'create https://example.org 3\nlist\nexit\n' | \
 
 **Workflow:** [`.github/workflows/final-project.yml`](https://github.com/ariverix/java-final-project-skf/blob/main/.github/workflows/final-project.yml).
 
-Последовательность на `push main`: параллельно запускаются `tests` (Maven/JUnit/Checkstyle, в том числе интеграционный тест API), `sast` (CodeQL Java), `sca` (Trivy, Maven dependency tree) и `secrets` (Gitleaks). При ошибке любого обязательного шага публикация отменяется. После их успеха job `image` собирает multistage Docker-образ, публикует его в **GHCR** под версионным тегом `sha-xxxxxxx`, а также под `latest`, затем скачивает опубликованный образ и выполняет E2E через HTTP API: `GET /health`, `POST /api/links`, `GET /api/links`. Отчёты Maven, Trivy и E2E загружаются как Actions artifacts; CodeQL публикует результат в GitHub Code Scanning.
+Последовательность на `push main`: параллельно запускаются `tests` (Maven/JUnit/Checkstyle, в том числе интеграционный тест API), `sast` (CodeQL Java), `sca` (Trivy, Maven dependency tree) и `secrets` (Gitleaks по всей доступной истории Git с `--all`). При ошибке любого обязательного шага публикация отменяется. После их успеха job `image` собирает multistage Docker-образ, публикует его в **GHCR** под версионным тегом `sha-xxxxxxx`, а также под `latest`, затем скачивает опубликованный образ и выполняет E2E через HTTP API: `GET /health`, `POST /api/links`, `GET /api/links`. Отчёты Maven, Trivy и E2E загружаются как Actions artifacts; CodeQL публикует результат в GitHub Code Scanning.
 
 Для `pull_request` выполняются проверки, но нет публикации и деплоя. Для ручного `workflow_dispatch` выполняются проверки и сборка образа. Деплой допускается **только в main (push или workflow_dispatch)** и после успеха `image`, когда задана переменная GitHub Actions **`DEPLOY_ENABLED=true`**.
 
@@ -148,7 +148,7 @@ curl -fsS http://127.0.0.1:8080/api/links
 bash ansible/connect.sh admin@vm.example.org
 ```
 
-[connect.sh](ansible/connect.sh) проверяет ключ сервера через уже доверенный SSH-сеанс и создаёт отдельную пару Ed25519 во временном каталоге. [prepare-host.sh](ansible/prepare-host.sh) устанавливает Docker Engine, Python 3, requests и готовит пользователя деплоя. Группа docker даёт права уровня root, поэтому для этой работы используйте отдельную учебную ВМ. Скрипт не меняет существующий неуправляемый аккаунт с тем же именем.
+[connect.sh](ansible/connect.sh) проверяет ключ сервера через уже доверенный SSH-сеанс и создаёт отдельную пару Ed25519 во временном каталоге. [prepare-host.sh](ansible/prepare-host.sh) устанавливает Docker Engine, Python 3, requests и создаёт пользователя со случайным именем, которое хранится на ВМ в закрытом каталоге и в GitHub Secrets. Группа docker даёт права уровня root, поэтому для этой работы используйте отдельную учебную ВМ. Скрипт не меняет существующий неуправляемый аккаунт с тем же именем.
 
 Сначала скрипт отключает деплой и проверяет SSH под новым пользователем и скачивание публичного образа на ВМ. Затем передаёт в GitHub Actions через stdin четыре секрета окружения `production` и удаляет локальную временную копию ключа при выходе. Для нового окружения разрешена только ветка `main`. Если окружение уже существует, проверьте его правила доступа до подключения.
 
