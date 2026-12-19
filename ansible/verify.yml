@@ -53,16 +53,8 @@
       ansible.builtin.assert:
         that:
           - health.content | trim == 'ok'
-          - (created.content | trim) is match('^short://[a-zA-Z0-9]+
+          - (created.content | trim) is match('^short://[a-zA-Z0-9]+$')
           - ((created.content | trim) ~ ' ' ~ test_url) in listed.content.splitlines()
-        quiet: true
-      no_log: true
-
-    - name: Report verified evidence without SSH credentials or existing link data
-      ansible.builtin.debug:
-        msg: "PASS: Remote Linux host, exact image, HTTP health, create and list; health=200, create=201, list=200; test link={{ created.content | trim }}"
-)
-          - (created.content | trim ~ ' ' ~ test_url) in listed.content.splitlines()
         quiet: true
       no_log: true
 
