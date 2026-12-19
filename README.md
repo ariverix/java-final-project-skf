@@ -111,3 +111,40 @@ printf 'create https://example.org 3\nlist\nexit\n' | \
 [Файл Dockerfile](https://github.com/ariverix/java-final-project-skf/blob/main/Dockerfile) · [Pipeline ci-cd.yml](https://github.com/ariverix/java-final-project-skf/blob/main/.github/workflows/ci-cd.yml) · [Запуски pipeline](https://github.com/ariverix/java-final-project-skf/actions/workflows/ci-cd.yml)
 
 **Примечание по секретам:** `GITHUB_TOKEN` автоматически выдаётся GitHub Actions; личный токен в репозитории и PDF не хранится.
+
+## Итоговый проект — полный CI/CD (до 17.01.2027)
+
+**Workflow:** [`.github/workflows/final-project.yml`](https://github.com/ariverix/java-final-project-skf/blob/main/.github/workflows/final-project.yml).
+
+Последовательность на `push main`: параллельно запускаются `tests` (Maven/JUnit/Checkstyle, в том числе интеграционный тест API), `sast` (CodeQL Java), `sca` (Trivy, Maven dependency tree) и `secrets` (Gitleaks). При ошибке любого обязательного шага публикация отменяется. После их успеха job `image` собирает multistage Docker-образ, публикует его в **GHCR** под неизменяемым тегом `sha-xxxxxxx`, а также под `latest`, затем скачивает опубликованный образ и выполняет E2E через HTTP API: `GET /health`, `POST /api/links`, `GET /api/links`. Отчёты Maven, Trivy и E2E загружаются как Actions artifacts; CodeQL публикует результат в GitHub Code Scanning.
+
+Для `pull_request` выполняются проверки, но нет публикации и деплоя. Для ручного `workflow_dispatch` выполняются проверки и сборка образа. Деплой допускается **только на push в main** и после успеха `image`, когда задана переменная GitHub Actions **`DEPLOY_ENABLED=true`**.
+
+### HTTP-режим приложения
+
+Обычный `docker run IMAGE` по-прежнему запускает консольную программу (это необходимо для сохранения поведения двух домашних работ). Для постоянного сервера добавлен аргумент `--http`:
+
+```bash
+docker run --rm -d --name link-shortener-http -p 127.0.0.1:8080:8080 \
+  -v java-link-shortener-data:/app/data \
+  ghcr.io/ariverix/java-final-project-skf:latest --http
+curl -fsS http://127.0.0.1:8080/health
+curl -fsS -X POST --data-binary 'https://example.org' http://127.0.0.1:8080/api/links
+curl -fsS http://127.0.0.1:8080/api/links
+```
+
+Этот HTTP-адаптер предназначен для учебного E2E и ограниченного доступа через SSH-туннель. **Не публикуйте порт 8080 в Интернет:** упрощённый API не предусматривает авторизацию.
+
+### Удалённый Ansible-деплой
+
+**Playbook:** [`ansible/deploy.yml`](https://github.com/ariverix/java-final-project-skf/blob/main/ansible/deploy.yml), шаблон inventory: [`ansible/inventory.example.ini`](https://github.com/ariverix/java-final-project-skf/blob/main/ansible/inventory.example.ini).
+
+Отдельный Linux-сервер или ВМ **должен быть доступен по SSH**, иметь Docker Engine и Python 3. Удалённый пользователь должен иметь право выполнять Docker-команды. Деплой не выполняется внутри GitHub Actions runner: Ansible подключается к независимому серверу из GitHub Actions.
+
+GitHub Secrets, необходимые для настоящего деплоя: `DEPLOY_HOST` (адрес), `DEPLOY_USER` (имя пользователя), `DEPLOY_SSH_KEY` (приватный SSH-ключ), `DEPLOY_KNOWN_HOSTS` (заранее проверенная запись доверенного SSH host key). В GitHub Actions Variables задаётся `DEPLOY_ENABLED=true`. Не добавляйте секреты в код или inventory.
+
+Ansible создаёт постоянный Docker volume, запускает контейнер с нужным SHA-тегом, связывает `127.0.0.1:8080` удалённого Linux с портом `8080` контейнера и проверяет `GET /health`. GitHub Actions **повторно запускает тот же playbook**, проверяет `changed=0 failed=0` и сохраняет итоговый отчёт. Без сервера и Secrets job `deploy` будет **skipped**, это не считается доказательством развёртывания.
+
+**Тег образа:** `ghcr.io/ariverix/java-final-project-skf:sha-<семь символов SHA>` — позволяет определить конкретную версию коммита. `latest` используется только как дополнительный удобный тег.
+
+Внешний доступ к работающему контейнеру допускается через SSH-туннель, например `ssh -L 8080:127.0.0.1:8080 user@server` и локальный `curl http://127.0.0.1:8080/health`.

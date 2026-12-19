@@ -1,0 +1,220 @@
+name: Skillfactory - Final CI/CD Project
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: final-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Unit tests and Checkstyle (Java 17)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure JDK and cache Maven dependencies
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Compile, run unit tests, HTTP integration tests, Checkstyle
+        run: mvn -B --no-transfer-progress clean verify
+      - name: Save JUnit reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-test-reports
+          path: target/surefire-reports/
+          if-no-files-found: ignore
+
+  sast:
+    name: SAST - CodeQL for Java
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Initialize CodeQL static analysis
+        uses: github/codeql-action/init@v4
+        with:
+          languages: java-kotlin
+          build-mode: none
+          queries: security-extended
+      - name: Analyze Java source
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:java-kotlin"
+
+  sca:
+    name: SCA - Trivy dependency scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Inspect dependency tree
+        run: |
+          mkdir -p security-results
+          mvn -B --no-transfer-progress dependency:tree -DoutputFile=security-results/maven-tree.txt
+      - name: Trivy software composition analysis
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          vuln-type: library
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          format: table
+          output: security-results/trivy-dependencies.txt
+      - name: Store SCA findings and dependency tree
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sca-dependency-report
+          path: security-results/
+          if-no-files-found: ignore
+
+  secrets:
+    name: Secret scan - Gitleaks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Scan repository and Git history
+        uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  image:
+    name: Build and push GHCR image, then run API E2E
+    if: github.event_name != 'pull_request'
+    needs: [tests, sast, sca, secrets]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
+      - name: Authenticate to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate versioned tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=sha,format=short,prefix=sha-
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+      - name: Multi-stage build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Pull and run a business-level HTTP E2E scenario
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:sha-${GITHUB_SHA:0:7}"
+          docker pull "$IMAGE"
+          docker run -d --name link-shortener-e2e -p 127.0.0.1:18080:8080 "$IMAGE" --http
+          trap 'docker logs link-shortener-e2e > e2e-container.log 2>&1 || true; docker rm -f link-shortener-e2e >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:18080/health >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:18080/health | tee e2e-health.txt
+          RESPONSE=$(curl --fail --silent --show-error -X POST --data-binary 'https://example.org' http://127.0.0.1:18080/api/links)
+          echo "Created: $RESPONSE" | tee e2e-create.txt
+          [[ "$RESPONSE" == short://* ]]
+          curl --fail --silent http://127.0.0.1:18080/api/links | tee e2e-list.txt
+          grep -Fq "https://example.org" e2e-list.txt
+          grep -Fq "$RESPONSE" e2e-list.txt
+          echo "PASS: Docker image pulled from GHCR; HTTP E2E create + list succeeds." | tee e2e-result.txt
+      - name: Upload E2E evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-docker-http
+          path: |
+            e2e-health.txt
+            e2e-create.txt
+            e2e-list.txt
+            e2e-result.txt
+            e2e-container.log
+          if-no-files-found: ignore
+
+  deploy:
+    name: Deploy to separate Linux VM via Ansible (SSH)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    needs: [image]
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Ansible and Docker collection on runner
+        run: |
+          python3 -m pip install --user ansible-core
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/ansible-galaxy" collection install community.docker
+      - name: Install SSH identity and create ephemeral inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          for value in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS; do
+            test -n "${!value}" || { echo "::error::Required GitHub Secret $value is missing."; exit 1; }
+          done
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/id_ed25519"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/id_ed25519" "$HOME/.ssh/known_hosts"
+          printf '[app]\ntarget ansible_host=%s ansible_user=%s ansible_ssh_private_key_file=%s/.ssh/id_ed25519 ansible_python_interpreter=/usr/bin/python3 ansible_ssh_common_args="-o StrictHostKeyChecking=yes"\n' \
+            "$DEPLOY_HOST" "$DEPLOY_USER" "$HOME" > "$RUNNER_TEMP/inventory.ini"
+      - name: Deploy immutable published version, verify remote health and Ansible idempotency
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEPLOY_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:sha-${GITHUB_SHA:0:7}"
+          ansible-playbook -i "$RUNNER_TEMP/inventory.ini" ansible/deploy.yml | tee "$RUNNER_TEMP/deploy-first.log"
+          ansible-playbook -i "$RUNNER_TEMP/inventory.ini" ansible/deploy.yml | tee "$RUNNER_TEMP/deploy-second.log"
+          grep -E 'target.*changed=0.*failed=0' "$RUNNER_TEMP/deploy-second.log"
+          {
+            echo 'First deploy:'; grep -E 'target.*ok=.*changed=' "$RUNNER_TEMP/deploy-first.log"
+            echo 'Idempotent repeat:'; grep -E 'target.*ok=.*changed=' "$RUNNER_TEMP/deploy-second.log"
+          } > deploy-summary.txt
+      - name: Upload sanitized Ansible report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ansible-deployment-report
+          path: deploy-summary.txt
+          if-no-files-found: ignore

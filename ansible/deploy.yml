@@ -1,0 +1,59 @@
+---
+- name: Deploy the published Java link-shortener container
+  hosts: app
+  gather_facts: false
+  vars:
+    image_ref: "{{ lookup('ansible.builtin.env', 'DEPLOY_IMAGE') }}"
+    service_container: java-link-shortener
+    service_volume: java-link-shortener-data
+  pre_tasks:
+    - name: Ensure a specific published image was provided
+      ansible.builtin.assert:
+        that:
+          - image_ref is match('^ghcr\\.io/[a-z0-9_./-]+:sha-[0-9a-f]{7}$')
+        fail_msg: "DEPLOY_IMAGE must contain an immutable sha-xxxxxxx tag."
+
+    - name: Check availability of Docker Engine on target
+      ansible.builtin.command:
+        cmd: docker info
+      changed_when: false
+      no_log: true
+
+  tasks:
+    - name: Ensure persistent storage volume exists
+      community.docker.docker_volume:
+        name: "{{ service_volume }}"
+        state: present
+
+    - name: Ensure published application image is running
+      community.docker.docker_container:
+        name: "{{ service_container }}"
+        image: "{{ image_ref }}"
+        pull: always
+        state: started
+        restart_policy: unless-stopped
+        command:
+          - "--http"
+        published_ports:
+          - "127.0.0.1:8080:8080"
+        volumes:
+          - "{{ service_volume }}:/app/data"
+        env:
+          PORT: "8080"
+
+    - name: Verify HTTP health endpoint on remote Linux host
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:8080/health"
+        method: GET
+        status_code: 200
+        return_content: true
+      register: health
+      retries: 12
+      delay: 2
+      until: health.status == 200
+      changed_when: false
+
+    - name: Check returned health response
+      ansible.builtin.assert:
+        that:
+          - health.content | trim == 'ok'

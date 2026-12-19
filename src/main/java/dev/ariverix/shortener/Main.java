@@ -19,6 +19,10 @@ public final class Main {
 
     public static void main(String[] args) {
         try {
+            if (args.length == 1 && "--http".equals(args[0])) {
+                HttpServerApp.run();
+                return;
+            }
             Config config = Config.load();
             LinkService links = new LinkService(new FileRepository(config.dataFile()),
                     new RandomCodes(), config, Clock.systemUTC(), System.out::println);
