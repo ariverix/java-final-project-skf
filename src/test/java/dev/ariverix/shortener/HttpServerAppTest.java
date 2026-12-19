@@ -29,7 +29,8 @@ public class HttpServerAppTest {
         LinkService links = new LinkService(new FileRepository(config.dataFile()),
                 new RandomCodes(), config, Clock.systemUTC(), message -> { });
         HttpServer server = HttpServerApp.start(0, links);
-        try (HttpClient client = HttpClient.newHttpClient()) {
+        HttpClient client = HttpClient.newHttpClient();
+        try {
             String base = "http://127.0.0.1:" + server.getAddress().getPort();
             HttpResponse<String> health = client.send(HttpRequest.newBuilder()
                     .uri(URI.create(base + "/health")).GET().build(),
