@@ -28,11 +28,15 @@ jobs:
           cache: maven
       - name: Compile, run unit tests, HTTP integration tests, Checkstyle
         run: mvn -B --no-transfer-progress clean verify
-      - name: Validate both Ansible playbooks
+      - name: Validate server setup and both Ansible playbooks
         run: |
+          bash -n ansible/connect.sh
+          bash -n ansible/prepare-host.sh
+          bash -n ansible/run-deploy.sh
+          shellcheck -S error ansible/*.sh
           python3 -m venv "$RUNNER_TEMP/ansible"
-          "$RUNNER_TEMP/ansible/bin/pip" install ansible-core
-          "$RUNNER_TEMP/ansible/bin/ansible-galaxy" collection install community.docker
+          "$RUNNER_TEMP/ansible/bin/pip" install ansible-core==2.22.1
+          "$RUNNER_TEMP/ansible/bin/ansible-galaxy" collection install community.docker:5.4.2
           "$RUNNER_TEMP/ansible/bin/ansible-playbook" -i ansible/inventory.example.ini ansible/deploy.yml --syntax-check
           "$RUNNER_TEMP/ansible/bin/ansible-playbook" -i ansible/inventory.example.ini ansible/verify.yml --syntax-check
       - name: Save JUnit reports
@@ -158,7 +162,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Use a fresh Docker client config to test anonymous GHCR access.
+          export DOCKER_CONFIG="$(mktemp -d)"
           docker pull "$IMAGE"
+          echo "Anonymous GHCR pull: $IMAGE" | tee e2e-image.txt
           docker run -d --name link-shortener-e2e -p 127.0.0.1:18080:8080 "$IMAGE" --http
           trap 'docker logs link-shortener-e2e > e2e-container.log 2>&1 || true; docker rm -f link-shortener-e2e >/dev/null 2>&1 || true' EXIT
           for attempt in $(seq 1 30); do
@@ -166,12 +173,12 @@ jobs:
             sleep 1
           done
           curl --fail --silent http://127.0.0.1:18080/health | tee e2e-health.txt
+          grep -Fxq 'ok' e2e-health.txt
           RESPONSE=$(curl --fail --silent --show-error -X POST --data-binary 'https://example.org' http://127.0.0.1:18080/api/links)
           echo "Created: $RESPONSE" | tee e2e-create.txt
           [[ "$RESPONSE" == short://* ]]
           curl --fail --silent http://127.0.0.1:18080/api/links | tee e2e-list.txt
-          grep -Fq "https://example.org" e2e-list.txt
-          grep -Fq "$RESPONSE" e2e-list.txt
+          grep -Fxq "$RESPONSE https://example.org" e2e-list.txt
           echo "PASS: Docker image pulled from GHCR; HTTP E2E create + list succeeds." | tee e2e-result.txt
       - name: Upload E2E evidence
         if: always()
@@ -179,6 +186,7 @@ jobs:
         with:
           name: e2e-docker-http
           path: |
+            e2e-image.txt
             e2e-health.txt
             e2e-create.txt
             e2e-list.txt
@@ -191,6 +199,7 @@ jobs:
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
     needs: [image]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: production
     permissions:
       contents: read
@@ -201,52 +210,20 @@ jobs:
       - name: Install Ansible and Docker collection on runner
         run: |
           python3 -m venv "$RUNNER_TEMP/ansible"
-          "$RUNNER_TEMP/ansible/bin/pip" install ansible-core
-          "$RUNNER_TEMP/ansible/bin/ansible-galaxy" collection install community.docker
+          "$RUNNER_TEMP/ansible/bin/pip" install ansible-core==2.22.1
+          "$RUNNER_TEMP/ansible/bin/ansible-galaxy" collection install community.docker:5.4.2
           echo "$RUNNER_TEMP/ansible/bin" >> "$GITHUB_PATH"
-      - name: Install SSH identity and create ephemeral inventory
+      - name: Deploy over SSH, repeat and verify remote application
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         shell: bash
-        run: |
-          set -euo pipefail
-          for value in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS; do
-            test -n "${!value}" || { echo "::error::Required GitHub Secret $value is missing."; exit 1; }
-          done
-          [[ "$DEPLOY_HOST" =~ ^[a-zA-Z0-9.-]+$ && "$DEPLOY_USER" =~ ^[a-zA-Z0-9_-]+$ ]]
-          umask 077
-          mkdir -p "$HOME/.ssh"
-          chmod 700 "$HOME/.ssh"
-          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/id_ed25519"
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
-          chmod 600 "$HOME/.ssh/id_ed25519" "$HOME/.ssh/known_hosts"
-          printf '[app]\ntarget ansible_host=%s ansible_user=%s ansible_ssh_private_key_file=%s/.ssh/id_ed25519 ansible_python_interpreter=/usr/bin/python3 ansible_ssh_common_args="-o StrictHostKeyChecking=yes"\n' \
-            "$DEPLOY_HOST" "$DEPLOY_USER" "$HOME" > "$RUNNER_TEMP/inventory.ini"
-      - name: Deploy immutable published version, verify remote health and Ansible idempotency
-        shell: bash
-        run: |
-          set -euo pipefail
-          export ANSIBLE_NOCOLOR=1
-          export RUNNER_MACHINE_ID_HASH="$(sha256sum /etc/machine-id | cut -d ' ' -f1)"
-          test -n "$DEPLOY_IMAGE"
-          ansible-playbook -i "$RUNNER_TEMP/inventory.ini" ansible/deploy.yml | tee "$RUNNER_TEMP/deploy-first.log"
-          ansible-playbook -i "$RUNNER_TEMP/inventory.ini" ansible/deploy.yml | tee "$RUNNER_TEMP/deploy-second.log"
-          grep -E '^target +:.*changed=0 +unreachable=0 +failed=0' "$RUNNER_TEMP/deploy-second.log"
-          {
-            echo "Image: $DEPLOY_IMAGE"
-            echo 'First deploy:'; grep -E '^target +:.*ok=.*changed=' "$RUNNER_TEMP/deploy-first.log"
-            echo 'Idempotent repeat:'; grep -E '^target +:.*ok=.*changed=' "$RUNNER_TEMP/deploy-second.log"
-          } > deploy-summary.txt
-          ansible-playbook -i "$RUNNER_TEMP/inventory.ini" ansible/verify.yml | tee "$RUNNER_TEMP/remote-e2e.log"
-          grep -F 'PASS: Remote Linux host, exact image, HTTP health, create and list' "$RUNNER_TEMP/remote-e2e.log" >> deploy-summary.txt
-          grep -E '^target +:.*ok=.*changed=' "$RUNNER_TEMP/remote-e2e.log" >> deploy-summary.txt
+        run: bash ansible/run-deploy.sh
       - name: Upload sanitized Ansible report
-        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: ansible-deployment-report
           path: deploy-summary.txt
-          if-no-files-found: ignore
+          if-no-files-found: error

@@ -21,7 +21,7 @@
       no_log: true
 
     - name: Obtain target Linux machine identity hash
-      ansible.builtin.command: sha256sum /etc/machine-id
+      ansible.builtin.command: sha256sum /etc/machine-id /proc/sys/kernel/random/boot_id
       register: remote_machine
       changed_when: false
       no_log: true
@@ -30,8 +30,11 @@
       ansible.builtin.assert:
         that:
           - lookup('ansible.builtin.env', 'RUNNER_MACHINE_ID_HASH') | length == 64
-          - remote_machine.stdout.split()[0] != lookup('ansible.builtin.env', 'RUNNER_MACHINE_ID_HASH')
+          - lookup('ansible.builtin.env', 'RUNNER_BOOT_ID_HASH') | length == 64
+          - remote_machine.stdout_lines[0].split()[0] != lookup('ansible.builtin.env', 'RUNNER_MACHINE_ID_HASH')
+          - remote_machine.stdout_lines[1].split()[0] != lookup('ansible.builtin.env', 'RUNNER_BOOT_ID_HASH')
         quiet: true
+      no_log: true
 
   tasks:
     - name: Ensure persistent storage volume exists
@@ -44,6 +47,7 @@
         name: "{{ service_container }}"
         image: "{{ image_ref }}"
         pull: missing
+        command_handling: correct
         state: started
         restart_policy: unless-stopped
         command:
@@ -61,13 +65,24 @@
         method: GET
         status_code: 200
         return_content: true
+        use_proxy: false
       register: health
       retries: 12
       delay: 2
-      until: health.status == 200
+      until: health.status == 200 and (health.content | trim) == 'ok'
       changed_when: false
 
     - name: Check returned health response
       ansible.builtin.assert:
         that:
           - health.content | trim == 'ok'
+
+    - name: Inspect container identity after successful startup
+      community.docker.docker_container_info:
+        name: "{{ service_container }}"
+      register: running
+      no_log: true
+
+    - name: Record container identity for comparison across both runs
+      ansible.builtin.debug:
+        msg: "container_id={{ running.container.Id }}"
