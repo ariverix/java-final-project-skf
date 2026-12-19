@@ -65,3 +65,49 @@ notices
 [Workflow](https://github.com/ariverix/java-final-project-skf/blob/main/.github/workflows/ci-cd.yml) · [Запуски GitHub Actions](https://github.com/ariverix/java-final-project-skf/actions/workflows/ci-cd.yml)
 
 Все действия выполняются на `ubuntu-latest` с Temurin JDK 17. Для работы стандартного workflow дополнительных секретов не требуется.
+
+## Docker / GHCR — Skillfactory, ДЗ №2
+
+Тот же самостоятельный Java 17 Maven-проект, **без замены исходников или учебного примера**. `Dockerfile` реализует multistage build:
+
+- **build:** `maven:3.9-eclipse-temurin-17` компилирует приложение, выполняет 35 тестов JUnit и Checkstyle через `mvn clean verify`.
+- **runtime:** `eclipse-temurin:17-jre-jammy` содержит только JRE 17, готовый `/app/app.jar` и пустой каталог `/app/data`. Maven, JDK, тесты и исходный код в финальный образ не попадают. Приложение запускается не от root.
+- Точка входа: `java -cp /app/app.jar dev.ariverix.shortener.Main`. Это **консольная программа (CLI)**, а не HTTP-сервер; порт открывать не требуется.
+
+### Автоматическая сборка и публикация
+
+Один и тот же `.github/workflows/ci-cd.yml` выполняет сборку/тесты и, только после их успеха, `publish-container`: авторизация в GHCR через `GITHUB_TOKEN` с `packages: write`, Buildx, метки `docker/metadata-action`, сборка/push с `docker/build-push-action`. Публикация запускается на push в **main** и при тегах `v*`; pull request только тестируется.
+
+**Registry:** GitHub Container Registry (GHCR)
+
+**Имя:** `ghcr.io/ariverix/java-final-project-skf`
+
+**Теги:** `latest` для main; `sha-<короткий SHA коммита>` для воспроизводимой версии; `v1.0.0` для тега версии (после создания соответствующего Git-тега).
+
+После push CI делает **docker pull опубликованного образа из GHCR**, запускает его, создаёт ссылку, проверяет вывод CLI и повторно запускает контейнер с тем же Docker volume, подтверждая сохранение данных. Логи сохраняются в Actions Artifacts.
+
+### Скачать и запустить образ
+
+Установка Docker обязательна. После публикации проверьте видимость пакета в GitHub Packages: у **нового GHCR-пакета по умолчанию Private**, даже если репозиторий публичный. Чтобы разрешить анонимный pull, в настройках пакета смените visibility на Public. Иначе для pull нужен вход в GHCR с токеном, имеющим `read:packages`.
+
+```bash
+docker pull ghcr.io/ariverix/java-final-project-skf:latest
+docker volume create shortener-data
+docker run --rm -it --name shortener \
+  -v shortener-data:/app/data \
+  ghcr.io/ariverix/java-final-project-skf:latest
+```
+
+В открывшемся CLI введите `help`, `create https://example.org 3`, `list`, `exit`. Для неинтерактивной проверки:
+
+```bash
+printf 'create https://example.org 3\nlist\nexit\n' | \
+  docker run --rm -i -v shortener-data:/app/data \
+  ghcr.io/ariverix/java-final-project-skf:latest
+```
+
+Локальная сборка: `docker build -t link-shortener:local .` и `docker run --rm -it link-shortener:local`.
+
+[Файл Dockerfile](https://github.com/ariverix/java-final-project-skf/blob/main/Dockerfile) · [Pipeline ci-cd.yml](https://github.com/ariverix/java-final-project-skf/blob/main/.github/workflows/ci-cd.yml) · [Запуски pipeline](https://github.com/ariverix/java-final-project-skf/actions/workflows/ci-cd.yml)
+
+**Примечание по секретам:** `GITHUB_TOKEN` автоматически выдаётся GitHub Actions; личный токен в репозитории и PDF не хранится.

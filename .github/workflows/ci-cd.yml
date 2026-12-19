@@ -42,6 +42,82 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  publish-container:
+    name: Docker - build, tag, push GHCR and test published image
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate image tags and OCI labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=sha,format=short,prefix=sha-
+            type=ref,event=tag
+
+      - name: Build and push multistage Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Pull the published image and smoke-test the Java CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:sha-${GITHUB_SHA:0:7}"
+          VOLUME="skillfactory-smoke-${GITHUB_RUN_ID}"
+          docker pull "$IMAGE"
+          docker volume create "$VOLUME"
+          trap 'docker volume rm -f "$VOLUME" >/dev/null 2>&1 || true' EXIT
+          printf 'create https://example.org 3\nlist\nexit\n' \
+            | docker run --rm -i \
+                --mount "type=volume,source=${VOLUME},target=/app/data" \
+                "$IMAGE" | tee docker-smoke.log
+          grep -Fq 'Короткая ссылка:' docker-smoke.log
+          grep -Fq 'https://example.org' docker-smoke.log
+          grep -Fq 'Работа завершена.' docker-smoke.log
+          printf 'list\nexit\n' \
+            | docker run --rm -i \
+                --mount "type=volume,source=${VOLUME},target=/app/data" \
+                "$IMAGE" | tee docker-persistence.log
+          grep -Fq 'https://example.org' docker-persistence.log
+          echo 'PASS: published image pulled, Java CLI works, data persists.'
+
+      - name: Save smoke-test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: docker-smoke-test
+          path: |
+            docker-smoke.log
+            docker-persistence.log
+          if-no-files-found: ignore
+
   publish-release:
     name: Deploy - publish a GitHub Release on a version tag
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
