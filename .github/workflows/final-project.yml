@@ -28,6 +28,13 @@ jobs:
           cache: maven
       - name: Compile, run unit tests, HTTP integration tests, Checkstyle
         run: mvn -B --no-transfer-progress clean verify
+      - name: Validate both Ansible playbooks
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ansible"
+          "$RUNNER_TEMP/ansible/bin/pip" install ansible-core
+          "$RUNNER_TEMP/ansible/bin/ansible-galaxy" collection install community.docker
+          "$RUNNER_TEMP/ansible/bin/ansible-playbook" -i ansible/inventory.example.ini ansible/deploy.yml --syntax-check
+          "$RUNNER_TEMP/ansible/bin/ansible-playbook" -i ansible/inventory.example.ini ansible/verify.yml --syntax-check
       - name: Save JUnit reports
         if: always()
         uses: actions/upload-artifact@v7
@@ -103,6 +110,8 @@ jobs:
     name: Build and push GHCR image, then run API E2E
     if: github.event_name != 'pull_request'
     needs: [tests, sast, sca, secrets]
+    outputs:
+      image_ref: ${{ steps.ref.outputs.image_ref }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -125,6 +134,7 @@ jobs:
             type=sha,format=short,prefix=sha-
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
       - name: Multi-stage build and push
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -134,11 +144,20 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Record immutable image reference
+        id: ref
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "image_ref=ghcr.io/${GITHUB_REPOSITORY,,}@$IMAGE_DIGEST" >> "$GITHUB_OUTPUT"
       - name: Pull and run a business-level HTTP E2E scenario
+        env:
+          IMAGE: ${{ steps.ref.outputs.image_ref }}
         shell: bash
         run: |
           set -euo pipefail
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:sha-${GITHUB_SHA:0:7}"
           docker pull "$IMAGE"
           docker run -d --name link-shortener-e2e -p 127.0.0.1:18080:8080 "$IMAGE" --http
           trap 'docker logs link-shortener-e2e > e2e-container.log 2>&1 || true; docker rm -f link-shortener-e2e >/dev/null 2>&1 || true' EXIT
@@ -169,29 +188,36 @@ jobs:
 
   deploy:
     name: Deploy to separate Linux VM via Ansible (SSH)
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
     needs: [image]
     runs-on: ubuntu-latest
     environment: production
+    permissions:
+      contents: read
     env:
-      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-      DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+      DEPLOY_IMAGE: ${{ needs.image.outputs.image_ref }}
     steps:
       - uses: actions/checkout@v7
       - name: Install Ansible and Docker collection on runner
         run: |
-          python3 -m pip install --user ansible-core
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/ansible-galaxy" collection install community.docker
+          python3 -m venv "$RUNNER_TEMP/ansible"
+          "$RUNNER_TEMP/ansible/bin/pip" install ansible-core
+          "$RUNNER_TEMP/ansible/bin/ansible-galaxy" collection install community.docker
+          echo "$RUNNER_TEMP/ansible/bin" >> "$GITHUB_PATH"
       - name: Install SSH identity and create ephemeral inventory
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         shell: bash
         run: |
           set -euo pipefail
           for value in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS; do
             test -n "${!value}" || { echo "::error::Required GitHub Secret $value is missing."; exit 1; }
           done
+          [[ "$DEPLOY_HOST" =~ ^[a-zA-Z0-9.-]+$ && "$DEPLOY_USER" =~ ^[a-zA-Z0-9_-]+$ ]]
+          umask 077
           mkdir -p "$HOME/.ssh"
           chmod 700 "$HOME/.ssh"
           printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/id_ed25519"
@@ -203,14 +229,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export DEPLOY_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:sha-${GITHUB_SHA:0:7}"
+          export ANSIBLE_NOCOLOR=1
+          export RUNNER_MACHINE_ID_HASH="$(sha256sum /etc/machine-id | cut -d ' ' -f1)"
+          test -n "$DEPLOY_IMAGE"
           ansible-playbook -i "$RUNNER_TEMP/inventory.ini" ansible/deploy.yml | tee "$RUNNER_TEMP/deploy-first.log"
           ansible-playbook -i "$RUNNER_TEMP/inventory.ini" ansible/deploy.yml | tee "$RUNNER_TEMP/deploy-second.log"
-          grep -E 'target.*changed=0.*failed=0' "$RUNNER_TEMP/deploy-second.log"
+          grep -E '^target +:.*changed=0 +unreachable=0 +failed=0' "$RUNNER_TEMP/deploy-second.log"
           {
-            echo 'First deploy:'; grep -E 'target.*ok=.*changed=' "$RUNNER_TEMP/deploy-first.log"
-            echo 'Idempotent repeat:'; grep -E 'target.*ok=.*changed=' "$RUNNER_TEMP/deploy-second.log"
+            echo "Image: $DEPLOY_IMAGE"
+            echo 'First deploy:'; grep -E '^target +:.*ok=.*changed=' "$RUNNER_TEMP/deploy-first.log"
+            echo 'Idempotent repeat:'; grep -E '^target +:.*ok=.*changed=' "$RUNNER_TEMP/deploy-second.log"
           } > deploy-summary.txt
+          ansible-playbook -i "$RUNNER_TEMP/inventory.ini" ansible/verify.yml | tee "$RUNNER_TEMP/remote-e2e.log"
+          grep -F 'PASS: Remote Linux host, exact image, HTTP health, create and list' "$RUNNER_TEMP/remote-e2e.log" >> deploy-summary.txt
+          grep -E '^target +:.*ok=.*changed=' "$RUNNER_TEMP/remote-e2e.log" >> deploy-summary.txt
       - name: Upload sanitized Ansible report
         if: always()
         uses: actions/upload-artifact@v7

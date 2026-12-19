@@ -1,0 +1,71 @@
+---
+- name: Verify the running deployment over SSH on the Linux target
+  hosts: app
+  connection: ssh
+  gather_facts: true
+  vars:
+    image_ref: "{{ lookup('ansible.builtin.env', 'DEPLOY_IMAGE') }}"
+    test_url: "https://example.org/skillfactory/{{ lookup('ansible.builtin.env', 'GITHUB_RUN_ID') }}-{{ lookup('ansible.builtin.env', 'GITHUB_RUN_ATTEMPT') }}"
+  tasks:
+    - name: Inspect the deployed container on target
+      community.docker.docker_container_info:
+        name: java-link-shortener
+      register: deployed
+      no_log: true
+
+    - name: Assert Linux target runs exactly the tested image
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.system == 'Linux'
+          - deployed.exists
+          - deployed.container.State.Running
+          - deployed.container.Config.Image == image_ref
+        quiet: true
+
+    - name: Check actual HTTP health response
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/health
+        status_code: 200
+        return_content: true
+      register: health
+      changed_when: false
+
+    - name: Create a test link via remote HTTP API
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/api/links
+        method: POST
+        body: "{{ test_url }}"
+        body_format: raw
+        status_code: 201
+        return_content: true
+      register: created
+      changed_when: true
+
+    - name: Read links via remote HTTP API
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/api/links
+        status_code: 200
+        return_content: true
+      register: listed
+      no_log: true
+
+    - name: Assert health, returned short link and exact URL mapping
+      ansible.builtin.assert:
+        that:
+          - health.content | trim == 'ok'
+          - (created.content | trim) is match('^short://[a-zA-Z0-9]+
+          - ((created.content | trim) ~ ' ' ~ test_url) in listed.content.splitlines()
+        quiet: true
+      no_log: true
+
+    - name: Report verified evidence without SSH credentials or existing link data
+      ansible.builtin.debug:
+        msg: "PASS: Remote Linux host, exact image, HTTP health, create and list; health=200, create=201, list=200; test link={{ created.content | trim }}"
+)
+          - (created.content | trim ~ ' ' ~ test_url) in listed.content.splitlines()
+        quiet: true
+      no_log: true
+
+    - name: Report verified evidence without SSH credentials or existing link data
+      ansible.builtin.debug:
+        msg: "PASS: Remote Linux host, exact image, HTTP health, create and list; health=200, create=201, list=200; test link={{ created.content | trim }}"

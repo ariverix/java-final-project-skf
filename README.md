@@ -49,7 +49,7 @@ notices
 
 ## Проверка
 
-`mvn test` запускает 35 тестов, `mvn verify` — тесты и Checkstyle. Та же проверка настроена в GitHub Actions.
+`mvn test` запускает 36 тестов, `mvn verify` — тесты и Checkstyle. Та же проверка настроена в GitHub Actions.
 
 Чтобы проверить истечение ссылки вручную, укажи в `application.properties` значения `ttl.seconds=10` и `cleanup.seconds=1`. Создай ссылку и через 10 секунд проверь `list` и `notices`.
 
@@ -57,7 +57,7 @@ notices
 
 В репозитории добавлен `.github/workflows/ci-cd.yml`, который выполняет:
 
-1. **Push** в любую ветку, **pull request**, ручной запуск — компиляцию Java 17, 35 JUnit 5 тестов и Checkstyle (`mvn clean verify`).
+1. **Push** в любую ветку, **pull request**, ручной запуск — компиляцию Java 17, 36 JUnit 5 тестов и Checkstyle (`mvn clean verify`).
 2. **Кэширование зависимостей Maven** с помощью `actions/setup-java@v6` (`cache: maven`).
 3. **Загрузку артефакта** `link-shortener-java17` с собранным JAR в разделе Actions → конкретный запуск → Artifacts.
 4. **Публикацию релиза** с JAR в GitHub Releases при отправке тега вида `v1.0.0`. Перед публикацией обязателен успешный прогон сборки и тестов.
@@ -70,9 +70,9 @@ notices
 
 Тот же самостоятельный Java 17 Maven-проект, **без замены исходников или учебного примера**. `Dockerfile` реализует multistage build:
 
-- **build:** `maven:3.9-eclipse-temurin-17` компилирует приложение, выполняет 35 тестов JUnit и Checkstyle через `mvn clean verify`.
+- **build:** `maven:3.9-eclipse-temurin-17` компилирует приложение, выполняет 36 тестов JUnit и Checkstyle через `mvn clean verify`.
 - **runtime:** `eclipse-temurin:17-jre-jammy` содержит только JRE 17, готовый `/app/app.jar` и пустой каталог `/app/data`. Maven, JDK, тесты и исходный код в финальный образ не попадают. Приложение запускается не от root.
-- Точка входа: `java -cp /app/app.jar dev.ariverix.shortener.Main`. Это **консольная программа (CLI)**, а не HTTP-сервер; порт открывать не требуется.
+- Точка входа: `java -cp /app/app.jar dev.ariverix.shortener.Main`. По умолчанию запускается **консольная программа (CLI)**; порт открывать не требуется. HTTP-режим включается только аргументом `--http`.
 
 ### Автоматическая сборка и публикация
 
@@ -116,9 +116,9 @@ printf 'create https://example.org 3\nlist\nexit\n' | \
 
 **Workflow:** [`.github/workflows/final-project.yml`](https://github.com/ariverix/java-final-project-skf/blob/main/.github/workflows/final-project.yml).
 
-Последовательность на `push main`: параллельно запускаются `tests` (Maven/JUnit/Checkstyle, в том числе интеграционный тест API), `sast` (CodeQL Java), `sca` (Trivy, Maven dependency tree) и `secrets` (Gitleaks). При ошибке любого обязательного шага публикация отменяется. После их успеха job `image` собирает multistage Docker-образ, публикует его в **GHCR** под неизменяемым тегом `sha-xxxxxxx`, а также под `latest`, затем скачивает опубликованный образ и выполняет E2E через HTTP API: `GET /health`, `POST /api/links`, `GET /api/links`. Отчёты Maven, Trivy и E2E загружаются как Actions artifacts; CodeQL публикует результат в GitHub Code Scanning.
+Последовательность на `push main`: параллельно запускаются `tests` (Maven/JUnit/Checkstyle, в том числе интеграционный тест API), `sast` (CodeQL Java), `sca` (Trivy, Maven dependency tree) и `secrets` (Gitleaks). При ошибке любого обязательного шага публикация отменяется. После их успеха job `image` собирает multistage Docker-образ, публикует его в **GHCR** под версионным тегом `sha-xxxxxxx`, а также под `latest`, затем скачивает опубликованный образ и выполняет E2E через HTTP API: `GET /health`, `POST /api/links`, `GET /api/links`. Отчёты Maven, Trivy и E2E загружаются как Actions artifacts; CodeQL публикует результат в GitHub Code Scanning.
 
-Для `pull_request` выполняются проверки, но нет публикации и деплоя. Для ручного `workflow_dispatch` выполняются проверки и сборка образа. Деплой допускается **только на push в main** и после успеха `image`, когда задана переменная GitHub Actions **`DEPLOY_ENABLED=true`**.
+Для `pull_request` выполняются проверки, но нет публикации и деплоя. Для ручного `workflow_dispatch` выполняются проверки и сборка образа. Деплой допускается **только в main (push или workflow_dispatch)** и после успеха `image`, когда задана переменная GitHub Actions **`DEPLOY_ENABLED=true`**.
 
 ### HTTP-режим приложения
 
@@ -143,8 +143,8 @@ curl -fsS http://127.0.0.1:8080/api/links
 
 GitHub Secrets, необходимые для настоящего деплоя: `DEPLOY_HOST` (адрес), `DEPLOY_USER` (имя пользователя), `DEPLOY_SSH_KEY` (приватный SSH-ключ), `DEPLOY_KNOWN_HOSTS` (заранее проверенная запись доверенного SSH host key). В GitHub Actions Variables задаётся `DEPLOY_ENABLED=true`. Не добавляйте секреты в код или inventory.
 
-Ansible создаёт постоянный Docker volume, запускает контейнер с нужным SHA-тегом, связывает `127.0.0.1:8080` удалённого Linux с портом `8080` контейнера и проверяет `GET /health`. GitHub Actions **повторно запускает тот же playbook**, проверяет `changed=0 failed=0` и сохраняет итоговый отчёт. Без сервера и Secrets job `deploy` будет **skipped**, это не считается доказательством развёртывания.
+Ansible создаёт постоянный Docker volume, запускает контейнер по точному `sha256`-digest образа, полученному после сборки и проверенному E2E, связывает `127.0.0.1:8080` удалённого Linux с портом `8080` контейнера и проверяет `GET /health`. GitHub Actions **повторно запускает тот же playbook**, проверяет `changed=0 failed=0` и сохраняет итоговый отчёт. После второго прогона отдельный [`ansible/verify.yml`](ansible/verify.yml) на удалённом сервере проверяет Docker-контейнер, digest, HTTP health и создание/получение тестовой ссылки. Создание тестовой ссылки изменяет данные намеренно и вынесено за пределы проверки идемпотентности. При выключенном `DEPLOY_ENABLED` job `deploy` будет **skipped**; при включении без обязательных секретов job завершится ошибкой, это не считается доказательством развёртывания.
 
-**Тег образа:** `ghcr.io/ariverix/java-final-project-skf:sha-<семь символов SHA>` — позволяет определить конкретную версию коммита. `latest` используется только как дополнительный удобный тег.
+**Тег образа:** `ghcr.io/ariverix/java-final-project-skf:sha-<семь символов SHA>` — позволяет определить версию коммита. Теги могут быть перезаписаны; для деплоя применяется только digest, исключающий гонку с workflow ДЗ №2. `latest` используется только как дополнительный удобный тег.
 
 Внешний доступ к работающему контейнеру допускается через SSH-туннель, например `ssh -L 8080:127.0.0.1:8080 user@server` и локальный `curl http://127.0.0.1:8080/health`.

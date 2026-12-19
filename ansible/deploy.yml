@@ -1,6 +1,7 @@
 ---
 - name: Deploy the published Java link-shortener container
   hosts: app
+  connection: ssh
   gather_facts: false
   vars:
     image_ref: "{{ lookup('ansible.builtin.env', 'DEPLOY_IMAGE') }}"
@@ -10,14 +11,27 @@
     - name: Ensure a specific published image was provided
       ansible.builtin.assert:
         that:
-          - image_ref is match('^ghcr\\.io/[a-z0-9_./-]+:sha-[0-9a-f]{7}$')
-        fail_msg: "DEPLOY_IMAGE must contain an immutable sha-xxxxxxx tag."
+          - image_ref is match('^ghcr[.]io/[a-z0-9_./-]+@sha256:[0-9a-f]{64}$')
+        fail_msg: "DEPLOY_IMAGE must contain an immutable GHCR SHA-256 digest."
 
     - name: Check availability of Docker Engine on target
       ansible.builtin.command:
         cmd: docker info
       changed_when: false
       no_log: true
+
+    - name: Obtain target Linux machine identity hash
+      ansible.builtin.command: sha256sum /etc/machine-id
+      register: remote_machine
+      changed_when: false
+      no_log: true
+
+    - name: Verify the SSH target is separate from the GitHub runner
+      ansible.builtin.assert:
+        that:
+          - lookup('ansible.builtin.env', 'RUNNER_MACHINE_ID_HASH') | length == 64
+          - remote_machine.stdout.split()[0] != lookup('ansible.builtin.env', 'RUNNER_MACHINE_ID_HASH')
+        quiet: true
 
   tasks:
     - name: Ensure persistent storage volume exists
@@ -29,7 +43,7 @@
       community.docker.docker_container:
         name: "{{ service_container }}"
         image: "{{ image_ref }}"
-        pull: always
+        pull: missing
         state: started
         restart_policy: unless-stopped
         command:
