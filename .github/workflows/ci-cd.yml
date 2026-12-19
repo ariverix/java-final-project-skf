@@ -1,0 +1,66 @@
+name: Skillfactory CI/CD - Java 17
+
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build, test and publish artifact
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Java 17 and cache Maven dependencies
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: pom.xml
+
+      - name: Build, run unit tests and Checkstyle
+        run: mvn --batch-mode --no-transfer-progress clean verify
+
+      - name: Verify built JAR exists
+        run: test -s target/link-shortener-1.0.0.jar
+
+      - name: Upload downloadable JAR
+        uses: actions/upload-artifact@v7
+        with:
+          name: link-shortener-java17
+          path: target/link-shortener-1.0.0.jar
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-release:
+    name: Deploy - publish a GitHub Release on a version tag
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download previously built artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: link-shortener-java17
+          path: dist
+
+      - name: Publish JAR to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/link-shortener-1.0.0.jar \
+            --title "Link Shortener $TAG" \
+            --notes "Automated Java 17 build and tests (GitHub Actions)."
