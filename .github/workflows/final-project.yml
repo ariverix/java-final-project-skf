@@ -12,7 +12,8 @@ permissions:
 
 concurrency:
   group: final-ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Never interrupt a publish or deployment on main.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   tests:
@@ -72,28 +73,47 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Inspect dependency tree
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Build SBOM with direct and transitive dependencies (test scope included)
         run: |
           mkdir -p security-results
-          mvn -B --no-transfer-progress dependency:tree -DoutputFile=security-results/maven-tree.txt
+          mvn -B --no-transfer-progress org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom \
+            -DincludeTestScope=true -DoutputFormat=json
+          cp target/bom.json security-results/sbom.json
+          mvn -B --no-transfer-progress dependency:tree -DoutputFile="$PWD/security-results/maven-tree.txt"
+          # Fail if the scanner would receive no third-party packages.
+          jq -e '.components | length > 0' security-results/sbom.json >/dev/null
       - name: Trivy software composition analysis
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          scan-type: fs
-          scan-ref: .
-          scanners: vuln
-          vuln-type: library
+          scan-type: sbom
+          scan-ref: security-results/sbom.json
           severity: HIGH,CRITICAL
           exit-code: '1'
           format: table
+          list-all-pkgs: 'true'
           output: security-results/trivy-dependencies.txt
-      - name: Store SCA findings and dependency tree
+      - name: Show SCA result
+        if: always()
+        run: |
+          {
+            echo "### SCA (Trivy)"
+            echo "Components in SBOM: $(jq '.components | length' security-results/sbom.json)"
+            echo '```'
+            cat security-results/trivy-dependencies.txt
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Store SCA findings, SBOM and dependency tree
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: sca-dependency-report
           path: security-results/
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   secrets:
     name: Secret scan - Gitleaks
@@ -117,75 +137,60 @@ jobs:
           "$RUNNER_TEMP/gitleaks" git --redact=100 --log-opts="--all" .
 
   image:
-    name: Build and push GHCR image, then run API E2E
+    name: Build image, run API E2E, push to GHCR
     if: github.event_name != 'pull_request'
     needs: [tests, sast, sca, secrets]
     outputs:
-      image_ref: ${{ steps.ref.outputs.image_ref }}
+      image_ref: ${{ steps.push.outputs.image_ref }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v3
-      - name: Authenticate to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Generate versioned tags
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=sha,format=short,prefix=sha-
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-      - name: Multi-stage build and push
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Record immutable image reference
-        id: ref
-        env:
-          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+      - name: Multi-stage build of the image
         run: |
           set -euo pipefail
-          [[ "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
-          echo "image_ref=ghcr.io/${GITHUB_REPOSITORY,,}@$IMAGE_DIGEST" >> "$GITHUB_OUTPUT"
-      - name: Pull and run a business-level HTTP E2E scenario
-        env:
-          IMAGE: ${{ steps.ref.outputs.image_ref }}
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          echo "TAG=sha-${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
+          docker build --pull -t "ghcr.io/${GITHUB_REPOSITORY,,}:sha-${GITHUB_SHA:0:7}" .
+      - name: E2E - create a link through the HTTP API of the built image
         shell: bash
         run: |
           set -euo pipefail
-          # Use a fresh Docker client config to test anonymous GHCR access.
-          export DOCKER_CONFIG="$(mktemp -d)"
-          docker pull "$IMAGE"
-          echo "Anonymous GHCR pull: $IMAGE" | tee e2e-image.txt
-          docker run -d --name link-shortener-e2e -p 127.0.0.1:18080:8080 "$IMAGE" --http
+          docker run -d --name link-shortener-e2e -p 127.0.0.1:18080:8080 "$IMAGE:$TAG" --http
           trap 'docker logs link-shortener-e2e > e2e-container.log 2>&1 || true; docker rm -f link-shortener-e2e >/dev/null 2>&1 || true' EXIT
           for attempt in $(seq 1 30); do
             if curl --fail --silent http://127.0.0.1:18080/health >/dev/null; then break; fi
             sleep 1
           done
-          curl --fail --silent http://127.0.0.1:18080/health | tee e2e-health.txt
+          curl --fail --silent --show-error http://127.0.0.1:18080/health | tee e2e-health.txt
           grep -Fxq 'ok' e2e-health.txt
           RESPONSE=$(curl --fail --silent --show-error -X POST --data-binary 'https://example.org' http://127.0.0.1:18080/api/links)
           echo "Created: $RESPONSE" | tee e2e-create.txt
           [[ "$RESPONSE" == short://* ]]
-          curl --fail --silent http://127.0.0.1:18080/api/links | tee e2e-list.txt
+          curl --fail --silent --show-error http://127.0.0.1:18080/api/links | tee e2e-list.txt
           grep -Fxq "$RESPONSE https://example.org" e2e-list.txt
-          echo "PASS: Docker image pulled from GHCR; HTTP E2E create + list succeeds." | tee e2e-result.txt
+          echo "PASS: HTTP E2E create + list succeeds on the image that is about to be published." | tee e2e-result.txt
+      - name: Push the tested image to GHCR
+        id: push
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$TAG"
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            docker tag "$IMAGE:$TAG" "$IMAGE:latest"
+            docker push "$IMAGE:latest"
+          fi
+          ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$TAG")
+          [[ "$ref" =~ ^ghcr\.io/.+@sha256:[a-f0-9]{64}$ ]]
+          # The package must be public: check an anonymous pull by digest.
+          DOCKER_CONFIG="$(mktemp -d)" docker pull "$ref"
+          echo "image_ref=$ref" >> "$GITHUB_OUTPUT"
+          printf 'Image: %s:%s\nDigest: %s\n' "$IMAGE" "$TAG" "$ref" | tee e2e-image.txt >> "$GITHUB_STEP_SUMMARY"
       - name: Upload E2E evidence
         if: always()
         uses: actions/upload-artifact@v7
