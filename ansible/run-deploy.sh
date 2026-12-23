@@ -30,7 +30,13 @@ Host target
   GlobalKnownHostsFile /dev/null
   ConnectTimeout 15
 EOF
+if [[ "$DEPLOY_HOST" == 127.0.0.1 && "${ANSIBLE_SSH_ARGS:-}" == *Port=2222* ]]; then
+  echo '  Port 2222' >> "$work/config"
+  ssh -F "$work/config" target 'docker info >/dev/null && echo "Guest SSH and Docker verified"'
+fi
 unset DEPLOY_HOST DEPLOY_USER
+# Restricted deployment keys intentionally disallow pseudo-terminal allocation.
+export ANSIBLE_SSH_USETTY=false ANSIBLE_PIPELINING=true
 printf '[app]\ntarget ansible_python_interpreter=/usr/bin/python3\n' > "$work/hosts.ini"
 export ANSIBLE_SSH_COMMON_ARGS="-F $work/config"
 export ANSIBLE_NOCOLOR=1 ANSIBLE_HOST_KEY_CHECKING=True
@@ -43,6 +49,7 @@ run_play() {
   echo "Running $play ($stage)"
   # Never publish raw SSH errors, inventory, server identity or existing links.
   if ! ansible-playbook -i "$work/hosts.ini" "ansible/$play.yml" >"$work/$stage.log" 2>&1; then
+    grep -Eo 'Permission denied|Connection refused|Connection timed out|Host key verification failed|PTY allocation request failed|No route to host|Could not resolve hostname|UNREACHABLE|MODULE FAILURE|Error connecting|No such file or directory|not a valid attribute|Unsupported parameters|Failed to pull|Cannot connect to the Docker daemon|Read timed out' "$work/$stage.log" | sort -u || true
     grep -E '^TASK \[|^target +:|^PLAY RECAP' "$work/$stage.log" | tail -n 4 || true
     echo "::error::Ansible $stage failed. Check the last task, SSH trust, Python and Docker access."
     exit 1
