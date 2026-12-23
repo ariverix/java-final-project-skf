@@ -219,6 +219,13 @@ jobs:
           "$RUNNER_TEMP/ansible/bin/pip" install ansible-core==2.22.1
           "$RUNNER_TEMP/ansible/bin/ansible-galaxy" collection install community.docker:5.4.2
           echo "$RUNNER_TEMP/ansible/bin" >> "$GITHUB_PATH"
+      - name: Connect ephemeral runner to the deployment tailnet
+        if: vars.DEPLOY_TAILSCALE == 'true'
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:skillfactory-ci
       - name: Deploy over SSH, repeat and verify remote application
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
