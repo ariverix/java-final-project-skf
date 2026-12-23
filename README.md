@@ -116,17 +116,27 @@ printf 'create https://example.org 3\nlist\nexit\n' | \
 
 **Workflow:** [`.github/workflows/final-project.yml`](https://github.com/ariverix/java-final-project-skf/blob/main/.github/workflows/final-project.yml).
 
-### Результаты проверки 19.12.2026
+### Результаты проверки 23.12.2026
 
-В [запуске № 50458055578](https://github.com/ariverix/java-final-project-skf/actions/runs/50458055578) успешно завершились пять заданий. [Maven](https://github.com/ariverix/java-final-project-skf/actions/runs/50458055578/job/155691061354) выполнил 36 тестов без ошибок и пропусков. Checkstyle не нашёл нарушений. Прошли [CodeQL](https://github.com/ariverix/java-final-project-skf/actions/runs/50458055578/job/155691061522), [Trivy](https://github.com/ariverix/java-final-project-skf/actions/runs/50458055578/job/155691061376) и [Gitleaks](https://github.com/ariverix/java-final-project-skf/actions/runs/50458055578/job/155691061163). В [HTTP E2E](https://github.com/ariverix/java-final-project-skf/actions/runs/50458055578/job/155691745185) контейнер запущен на runner. Созданная ссылка появилась в списке.
+В [запуске № 51301002955](https://github.com/ariverix/java-final-project-skf/actions/runs/51301002955) прошли [36 тестов и Checkstyle](https://github.com/ariverix/java-final-project-skf/actions/runs/51301002955/job/158475762651), [CodeQL](https://github.com/ariverix/java-final-project-skf/actions/runs/51301002955/job/158475762712), [Trivy](https://github.com/ariverix/java-final-project-skf/actions/runs/51301002955/job/158475762146), [Gitleaks](https://github.com/ariverix/java-final-project-skf/actions/runs/51301002955/job/158475762790), [публикация и HTTP E2E](https://github.com/ariverix/java-final-project-skf/actions/runs/51301002955/job/158476599155). Для E2E и деплоя использован один digest GHCR.
 
-[Удалённый деплой](https://github.com/ariverix/java-final-project-skf/actions/runs/50458055578/job/155692002555) получил статус `skipped`. Этот запуск не подтверждает работу на отдельном сервере. После подключения ВМ для проверки нужны ссылка на успешный job deploy и файл `deploy-summary.txt` из его артефакта.
+[Задание deploy-vm](https://github.com/ariverix/java-final-project-skf/actions/runs/51301002955/job/158477035840) запустило на runner временную Ubuntu 24.04 под QEMU/KVM. Ansible подключился по SSH через 127.0.0.1:2222 к гостевой системе с собственным ядром и Docker Engine. Ключи создаются заново для каждого запуска. Хеши machine ID и boot ID гостя отличаются от хешей runner. После проверки гостевая машина удаляется.
+
+| Проверка | Результат |
+| --- | --- |
+| Первый запуск deploy.yml | ok=10, changed=2, unreachable=0, failed=0 |
+| Повтор deploy.yml | ok=10, changed=0, unreachable=0, failed=0. ID контейнера сохранился |
+| verify.yml | health 200, создание 201, список 200. Проверены URL, короткий код и образ |
+
+[Артефакт Ansible](https://github.com/ariverix/java-final-project-skf/actions/runs/51301002955/artifacts/17648542587) содержит статистику обоих запусков. Отдельный сценарий API создаёт запись после проверки идемпотентности.
+
+[Chernov_CICD.pdf](https://github.com/ariverix/java-final-project-skf/blob/report/skillfactory-51301002955/Chernov_CICD.pdf) · [Сохранённый фрагмент лога](https://github.com/ariverix/java-final-project-skf/blob/report/skillfactory-51301002955/deploy-summary.txt)
 
 ### Этапы сборки
 
 Последовательность на `push main`: параллельно запускаются `tests` (Maven/JUnit/Checkstyle, в том числе интеграционный тест API), `sast` (CodeQL Java), `sca` (Trivy, Maven dependency tree) и `secrets` (Gitleaks по всей доступной истории Git с `--all`). При ошибке любого обязательного шага публикация отменяется. После их успеха job `image` собирает multistage Docker-образ, публикует его в **GHCR** под версионным тегом `sha-xxxxxxx`, а также под `latest`, затем скачивает опубликованный образ и выполняет E2E через HTTP API: `GET /health`, `POST /api/links`, `GET /api/links`. Отчёты Maven, Trivy и E2E загружаются как Actions artifacts; CodeQL публикует результат в GitHub Code Scanning.
 
-Для `pull_request` выполняются проверки, но нет публикации и деплоя. Для ручного `workflow_dispatch` выполняются проверки и сборка образа. Деплой допускается **только в main (push или workflow_dispatch)** и после успеха `image`, когда задана переменная GitHub Actions **`DEPLOY_ENABLED=true`**.
+Для `pull_request` выполняются проверки, но нет публикации и деплоя. Для ручного `workflow_dispatch` выполняются проверки и сборка образа. Деплой допускается **только в main (push или workflow_dispatch)** и после успеха `image`. По умолчанию выполняется `deploy-vm`. При `DEPLOY_ENABLED=true` вместо неё выполняется `deploy` для постоянного сервера. При `DEPLOY_TAILSCALE=true` ему нужны секреты `TS_OAUTH_CLIENT_ID` и `TS_OAUTH_SECRET` и доступ тега `tag:skillfactory-ci` к SSH сервера.
 
 ### HTTP-режим приложения
 
@@ -176,7 +186,7 @@ bash ansible/connect.sh admin@vm.example.org
 - [deploy.yml](ansible/deploy.yml) сравнивает хеши machine ID и boot ID с runner, создаёт том, запускает контейнер с `--http` и ждёт HTTP 200 с телом `ok`. Второй запуск с тем же digest должен вернуть `changed=0 unreachable=0 failed=0` и тот же ID контейнера.
 - [verify.yml](ansible/verify.yml) на сервере сверяет ID образа и digest, том и привязку порта. Для каждого прогона создаётся отдельная тестовая ссылка. После POST (201) проверяется точное совпадение короткого кода и URL в ответе GET (200). Эта запись создаётся отдельно от двух запусков деплоя.
 
-В [списке запусков](https://github.com/ariverix/java-final-project-skf/actions/workflows/final-project.yml) откройте конкретный запуск и проверьте **статус job deploy** и артефакт `ansible-deployment-report`. Если переменная выключена, `skipped` означает, что удалённой проверки не было. Для ручной проверки откройте туннель под своей административной учётной записью, затем в другом терминале выполните `curl -fsS http://127.0.0.1:18080/health`.
+В [списке запусков](https://github.com/ariverix/java-final-project-skf/actions/workflows/final-project.yml) откройте конкретный запуск и проверьте **статус выбранного задания deploy-vm или deploy** и артефакт `ansible-deployment-report`. Взаимоисключающие задания проверяются по отдельности. `skipped` у невыбранного варианта ожидаем. Для ручной проверки откройте туннель под своей административной учётной записью, затем в другом терминале выполните `curl -fsS http://127.0.0.1:18080/health`.
 
 ```bash
 ssh -N -L 18080:127.0.0.1:8080 admin@vm.example.org
