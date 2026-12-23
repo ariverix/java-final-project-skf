@@ -130,7 +130,7 @@ printf 'create https://example.org 3\nlist\nexit\n' | \
 
 [Артефакт Ansible](https://github.com/ariverix/java-final-project-skf/actions/runs/51301002955/artifacts/17648542587) содержит статистику обоих запусков. Отдельный сценарий API создаёт запись после проверки идемпотентности.
 
-[Chernov_CICD.pdf](https://github.com/ariverix/java-final-project-skf/blob/report/skillfactory-51301002955/Chernov_CICD.pdf) · [Сохранённый фрагмент лога](https://github.com/ariverix/java-final-project-skf/blob/report/skillfactory-51301002955/deploy-summary.txt)
+[Chernov_CICD.pdf](https://github.com/ariverix/java-final-project-skf/blob/main/Chernov_CICD.pdf) · [Сохранённый фрагмент лога](https://github.com/ariverix/java-final-project-skf/blob/main/deploy-summary.txt)
 
 ### Этапы сборки
 
