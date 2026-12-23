@@ -240,3 +240,91 @@ jobs:
           name: ansible-deployment-report
           path: deploy-summary.txt
           if-no-files-found: error
+
+  deploy-vm:
+    name: Deploy via SSH to temporary Ubuntu VM (QEMU)
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED != 'true'
+    needs: [image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    env:
+      DEPLOY_IMAGE: ${{ needs.image.outputs.image_ref }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install Ansible and Docker collection on runner
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ansible"
+          "$RUNNER_TEMP/ansible/bin/pip" install ansible-core==2.22.1
+          "$RUNNER_TEMP/ansible/bin/ansible-galaxy" collection install community.docker:5.4.2
+          echo "$RUNNER_TEMP/ansible/bin" >> "$GITHUB_PATH"
+      - name: Boot independent guest, provision Docker and run both Ansible passes
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage acl
+          work=$(mktemp -d "$RUNNER_TEMP/guest.XXXXXXXX")
+          cd "$work"
+          cleanup() {
+            if [[ -s vm.pid ]]; then kill "$(cat vm.pid)" || true; fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          base=https://cloud-images.ubuntu.com/releases/noble/release
+          disk=ubuntu-24.04-server-cloudimg-amd64.img
+          curl -fsSL --retry 3 "$base/SHA256SUMS" -o sums
+          curl -fsSL --retry 3 "$base/$disk" -o "$disk"
+          awk -v file="*$disk" '$2 == file {print}' sums | sha256sum -c -
+          qemu-img resize "$disk" 12G
+          ssh-keygen -q -t ed25519 -N '' -f admin
+          ssh-keygen -q -t ed25519 -N '' -f server
+          ssh-keygen -q -t ed25519 -N '' -f deploy
+          cat > user-data <<EOF
+          #cloud-config
+          ssh_pwauth: false
+          ssh_keys:
+            ed25519_private: |
+          $(sed 's/^/    /' server)
+            ed25519_public: $(cat server.pub)
+          ssh_authorized_keys:
+            - $(cat admin.pub)
+          EOF
+          echo "instance-id: sf-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > metadata
+          cloud-localds seed.iso user-data metadata
+          echo "127.0.0.1,[127.0.0.1]:2222 $(cat server.pub)" > known
+          accel=(-accel tcg -cpu max)
+          if [[ -c /dev/kvm ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+            accel=(-accel kvm -cpu host)
+          fi
+          qemu-system-x86_64 "${accel[@]}" -m 2048 -smp 2 -display none -serial file:boot.log \
+            -drive "file=$disk,format=qcow2,if=virtio" -drive file=seed.iso,format=raw,if=virtio,readonly=on \
+            -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 -daemonize -pidfile vm.pid
+          remote=(ssh -p 2222 -i admin -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work/known" ubuntu@127.0.0.1)
+          for i in {1..120}; do
+            if "${remote[@]}" true 2>/dev/null; then break; fi
+            sleep 4
+          done
+          "${remote[@]}" 'cloud-init status --wait && uname -sr && systemd-detect-virt'
+          "${remote[@]}" "sudo bash -s -- $(awk '{print $2}' deploy.pub)" < "$GITHUB_WORKSPACE/ansible/prepare-host.sh"
+          DEPLOY_USER=$("${remote[@]}" 'sudo cat /var/lib/skillfactory-shortener/managed-user')
+          echo "::add-mask::$DEPLOY_USER"
+          export DEPLOY_USER DEPLOY_HOST=127.0.0.1
+          DEPLOY_SSH_KEY=$(cat deploy)
+          DEPLOY_KNOWN_HOSTS=$(cat known)
+          export DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS
+          export ANSIBLE_SSH_ARGS="-o Port=2222 -o IdentitiesOnly=yes"
+          cd "$GITHUB_WORKSPACE"
+          bash ansible/run-deploy.sh
+      - name: Upload sanitized Ansible report
+        uses: actions/upload-artifact@v7
+        with:
+          name: ansible-deployment-report
+          path: deploy-summary.txt
+          if-no-files-found: error
