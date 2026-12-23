@@ -116,6 +116,14 @@ printf 'create https://example.org 3\nlist\nexit\n' | \
 
 **Workflow:** [`.github/workflows/final-project.yml`](https://github.com/ariverix/java-final-project-skf/blob/main/.github/workflows/final-project.yml).
 
+### Результаты проверки 19.12.2026
+
+В [запуске № 50458055578](https://github.com/ariverix/java-final-project-skf/actions/runs/50458055578) успешно завершились пять заданий. [Maven](https://github.com/ariverix/java-final-project-skf/actions/runs/50458055578/job/155691061354) выполнил 36 тестов без ошибок и пропусков. Checkstyle не нашёл нарушений. Прошли [CodeQL](https://github.com/ariverix/java-final-project-skf/actions/runs/50458055578/job/155691061522), [Trivy](https://github.com/ariverix/java-final-project-skf/actions/runs/50458055578/job/155691061376) и [Gitleaks](https://github.com/ariverix/java-final-project-skf/actions/runs/50458055578/job/155691061163). В [HTTP E2E](https://github.com/ariverix/java-final-project-skf/actions/runs/50458055578/job/155691745185) контейнер запущен на runner. Созданная ссылка появилась в списке.
+
+[Удалённый деплой](https://github.com/ariverix/java-final-project-skf/actions/runs/50458055578/job/155692002555) получил статус `skipped`. Этот запуск не подтверждает работу на отдельном сервере. После подключения ВМ для проверки нужны ссылка на успешный job deploy и файл `deploy-summary.txt` из его артефакта.
+
+### Этапы сборки
+
 Последовательность на `push main`: параллельно запускаются `tests` (Maven/JUnit/Checkstyle, в том числе интеграционный тест API), `sast` (CodeQL Java), `sca` (Trivy, Maven dependency tree) и `secrets` (Gitleaks по всей доступной истории Git с `--all`). При ошибке любого обязательного шага публикация отменяется. После их успеха job `image` собирает multistage Docker-образ, публикует его в **GHCR** под версионным тегом `sha-xxxxxxx`, а также под `latest`, затем скачивает опубликованный образ и выполняет E2E через HTTP API: `GET /health`, `POST /api/links`, `GET /api/links`. Отчёты Maven, Trivy и E2E загружаются как Actions artifacts; CodeQL публикует результат в GitHub Code Scanning.
 
 Для `pull_request` выполняются проверки, но нет публикации и деплоя. Для ручного `workflow_dispatch` выполняются проверки и сборка образа. Деплой допускается **только в main (push или workflow_dispatch)** и после успеха `image`, когда задана переменная GitHub Actions **`DEPLOY_ENABLED=true`**.
